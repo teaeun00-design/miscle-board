@@ -1,0 +1,264 @@
+# Gemini 자동 협업 — 이슈/PR/코멘트에 `@gemini` 를 쓰면 Gemini가 한국어 의견을 남깁니다.
+#
+# 사용법
+#   1) 이슈·PR 본문 또는 코멘트에 `@gemini 질문 내용` 이라고 씁니다.
+#   2) 워크플로가 제목·본문·최근 코멘트(PR은 변경 파일 요약까지)를 읽고
+#      `**Gemini 의견**` 코멘트를 답니다.
+#
+# 안전장치
+#   - 봇(github-actions[bot], ChatGPT 등 Bot 계정)이 쓴 글에는 반응하지 않습니다 → 무한 루프 차단.
+#   - 작성자는 OWNER/COLLABORATOR/MEMBER 또는 허용 목록(teaeun00-design, miscletany-ai)만 통과합니다.
+#   - 같은 이벤트에는 한 번만 답합니다(코멘트에 `<!-- for-... -->` 표식).
+#   - PR 코드는 체크아웃하지 않고 API로 메타데이터만 읽습니다(pull_request_target 안전 사용).
+#   - 공개 저장소에서는 프롬프트에 "개인정보 금지" 지침이 자동으로 붙습니다.
+#
+# 필요한 저장소 설정
+#   Settings → Secrets and variables → Actions → New repository secret
+#   이름: GEMINI_API_KEY   (없으면 워크플로가 명확한 오류로 멈춥니다)
+#   ※ 무료 등급 키는 모델별 하루 20회 한도입니다. 한도에 걸리면 다음 모델로 자동 전환합니다.
+
+name: Gemini 협업
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: gemini-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  gemini:
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.comment.user.type != 'Bot' && github.event.comment.user.login != 'github-actions[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Gemini 의견 작성
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.issue.title || github.event.pull_request.title }}
+          TEXT_BODY: ${{ github.event.comment.body || github.event.issue.body || github.event.pull_request.body }}
+          AUTHOR: ${{ github.event.comment.user.login || github.event.issue.user.login || github.event.pull_request.user.login }}
+          AUTHOR_TYPE: ${{ github.event.comment.user.type || github.event.issue.user.type || github.event.pull_request.user.type }}
+          ASSOC: ${{ github.event.comment.author_association || github.event.issue.author_association || github.event.pull_request.author_association }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          IS_PR: ${{ github.event_name == 'pull_request_target' || github.event.issue.pull_request != null }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, time, urllib.error, urllib.request
+
+          REPO        = os.environ.get("REPO", "")
+          EVENT       = os.environ.get("EVENT_NAME", "")
+          NUM         = (os.environ.get("ISSUE_NUMBER") or os.environ.get("PR_NUMBER") or "").strip()
+          BODY        = os.environ.get("TEXT_BODY") or ""
+          TITLE       = os.environ.get("TITLE") or ""
+          AUTHOR      = os.environ.get("AUTHOR") or ""
+          AUTHOR_TYPE = os.environ.get("AUTHOR_TYPE") or ""
+          ASSOC       = (os.environ.get("ASSOC") or "NONE").upper()
+          IS_PR       = (os.environ.get("IS_PR") or "").lower() == "true"
+          SHA         = (os.environ.get("PR_SHA") or "")[:40]
+          COMMENT_ID  = os.environ.get("COMMENT_ID") or ""
+          KEY         = os.environ.get("GEMINI_API_KEY") or ""
+
+          ALLOWED    = {"teaeun00-design", "miscletany-ai"}   # 대표 계정 + 스튜디오 ChatGPT 계정
+          PRIV_ASSOC = {"OWNER", "COLLABORATOR", "MEMBER"}
+          MENTION    = re.compile(r"@gemini(?![\w-])", re.I)
+          MARKER     = "<!-- gemini:auto -->"
+          # 무료 등급 키는 모델별 일일 20회 한도라, 한도에 걸리면 다음 모델로 넘어간다.
+          MODELS     = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.6-flash"]
+
+
+          def log(msg):
+              print(msg, flush=True)
+
+
+          def skip(reason):
+              log(f"건너뜀: {reason}")
+              sys.exit(0)
+
+
+          def gh(*args):
+              p = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if p.returncode != 0:
+                  log(f"gh {' '.join(args[:3])} 실패: {p.stderr.strip()[:300]}")
+                  return ""
+              return p.stdout
+
+
+          def clip(text, n):
+              text = (text or "").strip()
+              return text if len(text) <= n else text[:n] + "\n…(생략)"
+
+
+          # ── 1. 조건 판단 ─────────────────────────────────────────────
+          if not NUM:
+              skip("이슈/PR 번호 없음")
+          if not MENTION.search(BODY):
+              skip("@gemini 멘션 없음")
+          if AUTHOR_TYPE.lower() == "bot" or AUTHOR.endswith("[bot]") or AUTHOR in {"github-actions", "gemini-collaborate"}:
+              skip(f"봇 작성({AUTHOR}) — 무한 루프 방지")
+          if not (ASSOC in PRIV_ASSOC or AUTHOR in ALLOWED):
+              skip(f"권한 없는 작성자({AUTHOR}, assoc={ASSOC})")
+          if not KEY:
+              log("::error::GEMINI_API_KEY 시크릿이 이 저장소에 없습니다. Settings → Secrets and variables → Actions → New repository secret 에서 등록해 주세요.")
+              sys.exit(1)
+
+          event_key = f"for-comment:{COMMENT_ID}" if COMMENT_ID else (f"for-pr:{SHA}" if IS_PR else f"for-issue:{NUM}")
+
+          # ── 2. 기존 코멘트 읽기(중복 방지 + 대화 맥락) ────────────────
+          raw = gh("api", f"repos/{REPO}/issues/{NUM}/comments?per_page=100", "--jq", '.[] | {login: .user.login, body: .body} | tojson')
+          comments = []
+          for line in raw.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              try:
+                  comments.append(json.loads(line))
+              except json.JSONDecodeError:
+                  pass
+
+          for c in comments:
+              if c["login"] in {"github-actions[bot]", "gemini-collaborate[bot]"} and MARKER in (c.get("body") or ""):
+                  if f"<!-- {event_key} -->" in c["body"]:
+                      skip("이미 이 이벤트에 대한 Gemini 의견이 있음(중복 방지)")
+
+          history = []
+          for c in comments:
+              if c["login"] in {"github-actions[bot]", "gemini-collaborate[bot]"} and MARKER in (c.get("body") or ""):
+                  continue
+              history.append(f"- {c['login']}: {clip(c.get('body'), 700)}")
+          history = history[-6:]
+
+          # ── 3. 저장소 성격·PR 변경 파일 ─────────────────────────────
+          is_public = False
+          repo_info = gh("api", f"repos/{REPO}", "--jq", "[.private, .visibility] | @tsv")
+          if repo_info.strip():
+              parts = repo_info.strip().split("\t")
+              is_public = parts[0].strip().lower() == "false"
+
+          files_summary = ""
+          if IS_PR:
+              files_raw = gh("api", f"repos/{REPO}/pulls/{NUM}/files?per_page=100", "--jq", '.[] | "\\(.status) +\\(.additions)/-\\(.deletions) \\(.filename)"')
+              files = [l for l in files_raw.splitlines() if l.strip()][:40]
+              if files:
+                  files_summary = "\n".join(files)
+
+          # ── 4. 프롬프트 ─────────────────────────────────────────────
+          kind = "PR" if IS_PR else "이슈"
+          rules = [
+              "결론을 먼저, 5줄 안팎의 핵심 의견 + 필요하면 짧은 목록. 전체 900자 이내.",
+              "실행 가능하게: 무엇을 어떻게 바꿀지 파일·설정·명령 수준으로. 확실하지 않은 것은 '추정'이라고 밝혀라.",
+              "한국어, 담백하고 실용적인 말투. 이모지·과장·인사말 금지.",
+              "동의만 하지 말고, 빠진 위험(권한·비용·개인정보·유지보수)이 보이면 짚어라.",
+              "출력은 코멘트 본문만. 첫 줄은 반드시 `**Gemini 의견**`.",
+          ]
+          if is_public:
+              rules.append("이 저장소는 공개(누구나 열람) 상태다. 회원 실명·전화번호·이메일·주소 등 개인정보를 절대 쓰지 말고 '회원 A'처럼 익명으로 표현하라.")
+
+          prompt = f"""당신은 미슬(miscle) 피트니스 스튜디오의 개발 협업 파트너입니다.
+          GitHub 저장소 `{REPO}` 의 {kind} #{NUM} 에 대해 한국어 의견을 남깁니다.
+
+          ## 작성 규칙
+          """ + "\n".join(f"- {r}" for r in rules) + f"""
+
+          ## {kind} 제목
+          {clip(TITLE, 300)}
+
+          ## {kind} 본문
+          {clip(BODY, 6000)}
+          """
+          if files_summary:
+              prompt += f"\n## 변경 파일 (status +추가/-삭제 경로)\n{files_summary}\n"
+          if history:
+              prompt += "\n## 최근 코멘트\n" + "\n".join(history) + "\n"
+
+          # ── 5. Gemini 호출(모델 폴백) ────────────────────────────────
+          def call_gemini(model):
+              payload = json.dumps({
+                  "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                  "generationConfig": {"maxOutputTokens": 3072},
+              }).encode()
+              req = urllib.request.Request(
+                  f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                  data=payload,
+                  headers={"Content-Type": "application/json", "x-goog-api-key": KEY},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      data = json.load(r)
+              except urllib.error.HTTPError as e:
+                  detail = e.read().decode("utf-8", "replace")[:300]
+                  return None, f"HTTP {e.code} {detail}"
+              except Exception as e:  # noqa: BLE001
+                  return None, f"{type(e).__name__}: {e}"
+
+              cand = (data.get("candidates") or [{}])[0]
+              text = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts", []))
+              if not text.strip():
+                  return None, f"빈 응답 (finishReason={cand.get('finishReason')})"
+              return text.strip(), ""
+
+
+          answer, used, last_err = "", "", ""
+          for model in MODELS:
+              for attempt in (1, 2):
+                  answer, err = call_gemini(model)
+                  if answer:
+                      break
+                  last_err = f"{model}: {err}"
+                  if err.startswith("HTTP 503") and attempt == 1:
+                      time.sleep(5)
+                      continue
+                  break
+              if answer:
+                  used = model
+                  break
+              log(f"모델 {model} 실패 → 다음 모델 시도 ({err[:120]})")
+              if err.startswith(("HTTP 400", "HTTP 401", "HTTP 403")):
+                  break  # 키·요청 자체의 문제면 폴백해도 같다
+              if err.startswith("HTTP 429"):
+                  time.sleep(2)
+
+          if not answer:
+              log(f"::error::Gemini 응답을 받지 못했습니다(모든 모델 소진/실패). 마지막 오류: {last_err}")
+              sys.exit(1)
+
+          # ── 6. 코멘트 작성 ──────────────────────────────────────────
+          body = answer.strip()
+          if not body.startswith("**Gemini 의견**"):
+              body = "**Gemini 의견**\n\n" + body
+          body = body[:55000]
+          body += f"\n\n<!-- {event_key} -->\n{MARKER}"
+
+          with open("/tmp/gemini_comment.md", "w", encoding="utf-8") as f:
+              f.write(body)
+
+          if os.environ.get("GEMINI_DRY_RUN") == "1":
+              log("── DRY RUN (게시하지 않음) ──\n" + body)
+              sys.exit(0)
+
+          cmd = ["pr" if IS_PR else "issue", "comment", NUM, "-R", REPO, "--body-file", "/tmp/gemini_comment.md"]
+          p = subprocess.run(["gh", *cmd], capture_output=True, text=True)
+          if p.returncode != 0:
+              log(f"::error::코멘트 작성 실패: {p.stderr.strip()[:400]}")
+              sys.exit(1)
+
+          log(f"완료: {REPO} {kind} #{NUM} 에 Gemini 의견을 남겼습니다 (model={used})")
+          PY
