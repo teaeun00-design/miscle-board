@@ -22,7 +22,8 @@
 #   - 권한은 `contents: read` + 이슈/PR 댓글 쓰기뿐입니다. 머지·배포·저장소 설정 변경 권한은 없습니다.
 #   - 프롬프트에 "코드 수정·커밋·PR 생성 금지, 답변만" 을 고정합니다.
 #   - 공개 저장소에서는 개인정보 금지 지침이 자동으로 더해집니다.
-#   - 무료 Gemini API 키 한도(429)에 걸리면 실패 안내 댓글을 남기고 끝냅니다(그날 몫은 다음 날로).
+#   - 무료 Gemini API 키는 모델별 하루 한도가 있습니다(실측 2026-12-11: gemini-3.8-flash 20회/일, 태평양 자정=17:00 KST 리셋).
+#     한도(429)에 걸리면 flash-lite(무료 500회/일)로 자동 한 번 더 시도하고, 둘 다 실패하면 실패 안내 댓글을 남깁니다.
 
 name: Gemini CLI 협업
 
@@ -200,9 +201,12 @@ jobs:
               f.write("prompt<<GEMINI_PROMPT_EOF\n" + prompt + "\nGEMINI_PROMPT_EOF\n")
           PY
 
-      - name: Gemini CLI 실행
+      # 무료 등급은 모델별 하루 요청 수 한도가 있다(실측: gemini-3.8-flash 20회/일, 태평양 자정=17:00 KST 리셋).
+      # 한도에 걸리면 아래 대체 모델(flash-lite, 무료 500회/일)로 한 번 더 시도한다.
+      - name: Gemini CLI 실행 (기본 모델)
         id: gemini
         if: steps.target.outputs.num != ''
+        continue-on-error: true
         uses: google-github-actions/run-gemini-cli@v0
         env:
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
@@ -221,13 +225,37 @@ jobs:
               "telemetry": { "enabled": false }
             }
 
+      - name: Gemini CLI 실행 (대체 모델 — 한도 소진 시)
+        id: gemini_fallback
+        if: steps.target.outputs.num != '' && steps.gemini.outcome == 'failure'
+        continue-on-error: true
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_cli_version: 'latest'
+          gemini_model: ${{ vars.GEMINI_MODEL_FALLBACK || 'gemini-3.5-flash-lite' }}
+          workflow_name: 'gemini-cli'
+          github_issue_number: ${{ steps.target.outputs.num }}
+          upload_artifacts: 'false'
+          prompt: ${{ steps.prep.outputs.prompt }}
+          settings: |-
+            {
+              "model": { "maxSessionTurns": 15 },
+              "telemetry": { "enabled": false }
+            }
+
       - name: 결과 댓글 올리기
-        if: steps.target.outputs.num != '' && steps.gemini.outputs.summary != ''
+        if: >-
+          steps.target.outputs.num != '' &&
+          (steps.gemini.outputs.summary != '' || steps.gemini_fallback.outputs.summary != '')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           NUM: ${{ steps.target.outputs.num }}
-          SUMMARY: ${{ steps.gemini.outputs.summary }}
+          SUMMARY: ${{ steps.gemini.outputs.summary || steps.gemini_fallback.outputs.summary }}
           EVENT_KEY: ${{ steps.target.outputs.event_key }}
         run: |
           python3 - <<'PY'
@@ -246,7 +274,10 @@ jobs:
           gh issue comment "$NUM" -R "$REPO" --body-file /tmp/gemini_cli_comment.md
 
       - name: 실패 안내
-        if: failure() && steps.target.outputs.num != ''
+        if: >-
+          always() && steps.target.outputs.num != '' &&
+          steps.gemini.outcome == 'failure' &&
+          (steps.gemini_fallback.outcome == 'failure' || steps.gemini_fallback.outcome == 'skipped')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
