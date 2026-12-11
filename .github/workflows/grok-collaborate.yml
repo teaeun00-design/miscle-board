@@ -7,12 +7,17 @@
 #      xAI Responses API(`grok-4.7`, web_search·x_search 켜짐)로 답을 만들어
 #      `**Grok 의견**` 코멘트를 답니다.
 #   3) 보고 형식은 [1. 핵심 요약(결론) → 2. 근거/실시간 반응 → 3. 실행 제안(액션 아이템)] 고정입니다.
+#   4) 정기 처리(2026-12-12 대표 지시): 이슈에 라벨 `grok:todo` 를 붙여 두면 매일 09:10·21:10(KST)에
+#      아직 Grok 답이 없는 이슈 1건씩 골라 의견을 달고 라벨을 뗍니다. 라벨 이슈가 없으면 API 호출 0.
+#      Actions 탭 → "Grok 협업" → Run workflow 로 바로 한 번 돌릴 수도 있습니다.
 #
 # 안전장치
 #   - `github.event.sender.type != 'Bot'` : 봇(github-actions[bot], ChatGPT 등)이 쓴 글에는 반응하지 않습니다.
 #   - 첫 줄이 `**Grok 의견**` 이거나 `<!-- grok -->` 표식이 있는 글, 자동화 계정의 글은 건너뜁니다(무한 루프 차단).
 #   - 같은 이벤트에는 한 번만 답합니다(`<!-- for-comment:<id> -->` 표식).
-#   - 이슈/PR 하나에서 Grok 코멘트는 최대 3회입니다.
+#   - 이슈/PR 하나에서 Grok 코멘트는 기본 최대 5회입니다(2026-12-12, 예전 3회).
+#     저장소 변수 GROK_MAX_PER_ISSUE 로 바꿀 수 있습니다(Settings → Secrets and variables → Actions → Variables).
+#   - 크레딧 부족(HTTP 402)이면 이슈에 '충전 필요' 안내를 한 번만 남깁니다(Grok 답 횟수에 세지 않음).
 #   - 작성자는 OWNER/COLLABORATOR/MEMBER 또는 허용 목록(teaeun00-design, miscletany-ai)만 통과합니다.
 #   - PR 코드는 체크아웃하지 않고 GitHub API로 파일 목록만 읽습니다(쓰기 권한 최소).
 #   - 코드·문서·마케팅 의견만 냅니다. 머지·배포·main 푸시·계정·결제 변경은 하지 않고 제안도 하지 않습니다.
@@ -31,6 +36,9 @@ on:
     types: [opened]
   issue_comment:
     types: [created]
+  schedule:
+    - cron: '10 0,12 * * *'   # 매일 09:10·21:10 KST — 라벨 grok:todo 미처리 이슈 1건
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -45,14 +53,62 @@ jobs:
   grok:
     # 봇이 쓴 글은 러너를 띄우기 전에 거른다. `@grok` 이 없으면 여기서 끝나 비용·대기 0.
     if: >-
-      github.event.sender.type != 'Bot' &&
-      (contains(github.event.comment.body, '@grok') ||
-       contains(github.event.issue.body, '@grok') ||
-       contains(github.event.issue.title, '@grok'))
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event.sender.type != 'Bot' &&
+       (contains(github.event.comment.body, '@grok') ||
+        contains(github.event.issue.body, '@grok') ||
+        contains(github.event.issue.title, '@grok')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: 대상 정하기 (정기 처리면 grok:todo 이슈 1건)
+        id: target
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          repo = os.environ["REPO"]
+
+          def out(k, v):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"{k}<<GROK_EOF\n{v}\nGROK_EOF\n")
+
+          p = subprocess.run(["gh", "api", f"repos/{repo}/issues?state=open&labels=grok:todo&per_page=30",
+                              "--jq", ".[] | {number, title, body, user: .user.login, assoc: .author_association,"
+                                      " pr: (.pull_request != null)} | tojson"],
+                             capture_output=True, text=True)
+          picked = None
+          for line in (p.stdout or "").splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              try:
+                  it = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              c = subprocess.run(["gh", "api", f"repos/{repo}/issues/{it['number']}/comments?per_page=100",
+                                  "--jq", ".[] | .body"], capture_output=True, text=True)
+              if f"<!-- for-todo:{it['number']} -->" in (c.stdout or ""):
+                  continue          # 이미 정기 처리로 답한 이슈(라벨만 남은 경우)
+              picked = it
+              break
+          if not picked:
+              print("처리할 이슈 없음(라벨 grok:todo 중 미답변 0건) — 호출하지 않고 종료")
+              out("num", "")
+              raise SystemExit(0)
+          out("num", str(picked["number"]))
+          out("title", (picked.get("title") or "")[:300])
+          out("body", (picked.get("body") or "")[:8000])
+          out("author", picked.get("user") or "")
+          out("assoc", picked.get("assoc") or "NONE")
+          out("is_pr", "true" if picked.get("pr") else "false")
+          PY
+
       - name: Grok 의견 작성
+        if: (github.event_name != 'schedule' && github.event_name != 'workflow_dispatch') || steps.target.outputs.num != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
@@ -60,16 +116,18 @@ jobs:
           EVENT: ${{ github.event_name }}
           SENDER: ${{ github.event.sender.login }}
           SENDER_TYPE: ${{ github.event.sender.type }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_NUMBER: ${{ steps.target.outputs.num || github.event.issue.number }}
+          TODO_MODE: ${{ steps.target.outputs.num != '' && 'true' || 'false' }}
+          MAX_PER_ISSUE_VAR: ${{ vars.GROK_MAX_PER_ISSUE }}
           COMMENT_ID: ${{ github.event.comment.id }}
           COMMENT_AT: ${{ github.event.comment.created_at }}
-          TITLE: ${{ github.event.issue.title }}
-          TEXT: ${{ github.event.comment.body || github.event.issue.body }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
-          AUTHOR: ${{ github.event.comment.user.login || github.event.issue.user.login }}
+          TITLE: ${{ steps.target.outputs.title || github.event.issue.title }}
+          TEXT: ${{ steps.target.outputs.body || github.event.comment.body || github.event.issue.body }}
+          ISSUE_BODY: ${{ steps.target.outputs.body || github.event.issue.body }}
+          AUTHOR: ${{ steps.target.outputs.author || github.event.comment.user.login || github.event.issue.user.login }}
           AUTHOR_TYPE: ${{ github.event.comment.user.type || github.event.issue.user.type }}
-          ASSOC: ${{ github.event.comment.author_association || github.event.issue.author_association }}
-          IS_PR: ${{ github.event.issue.pull_request != null }}
+          ASSOC: ${{ steps.target.outputs.assoc || github.event.comment.author_association || github.event.issue.author_association }}
+          IS_PR: ${{ steps.target.outputs.is_pr || (github.event.issue.pull_request != null) }}
         run: |
           python3 - <<'PY'
           import json, os, re, subprocess, sys, time, urllib.error, urllib.request
@@ -90,6 +148,7 @@ jobs:
           COMMENT_AT  = os.environ.get("COMMENT_AT") or ""
           IS_PR       = (os.environ.get("IS_PR") or "").lower() == "true"
           KEY         = os.environ.get("XAI_API_KEY") or ""
+          TODO_MODE   = (os.environ.get("TODO_MODE") or "").lower() == "true"
 
           T0 = time.time()
           ALLOWED       = {"teaeun00-design", "miscletany-ai"}   # 대표 계정 + 스튜디오 ChatGPT 계정
@@ -99,7 +158,11 @@ jobs:
           MENTION       = re.compile(r"@grok(?![A-Za-z0-9_-])", re.I)
           MARKER        = "<!-- grok -->"
           HEADER        = "**Grok 의견**"
-          MAX_PER_ISSUE = 3
+          try:
+              MAX_PER_ISSUE = max(1, int((os.environ.get("MAX_PER_ISSUE_VAR") or "5").strip()))
+          except ValueError:
+              MAX_PER_ISSUE = 5
+          FAIL_MARKER   = "<!-- grok:failed -->"      # 크레딧 부족 안내. MARKER와 달라 Grok 답 횟수에 안 센다.
           MODELS        = ["grok-4.7", "grok-4.6"]      # 4.7 우선, 막히면 한 단계 아래로
           EFFORT        = "medium"                      # low/medium/high/xhigh
           MAX_TOKENS    = 3000
@@ -131,7 +194,7 @@ jobs:
           # ── 1. 조건 판단 ─────────────────────────────────────────────
           if not NUM:
               skip("이슈/PR 번호 없음")
-          if not MENTION.search(BODY) and not MENTION.search(TITLE):
+          if not TODO_MODE and not MENTION.search(BODY) and not MENTION.search(TITLE):
               skip("@grok 멘션 없음")
           if SENDER_TYPE.lower() == "bot" or AUTHOR_TYPE.lower() == "bot" or AUTHOR.endswith("[bot]"):
               skip(f"봇 작성({AUTHOR or SENDER}) — 무한 루프 방지")
@@ -148,7 +211,10 @@ jobs:
                   "이름 XAI_API_KEY 로 등록하면 다음 멘션부터 자동으로 답합니다.")
               sys.exit(1)
 
-          event_key = f"for-comment:{COMMENT_ID}" if COMMENT_ID else f"for-issue:{NUM}"
+          if TODO_MODE:
+              event_key = f"for-todo:{NUM}"
+          else:
+              event_key = f"for-comment:{COMMENT_ID}" if COMMENT_ID else f"for-issue:{NUM}"
 
           # ── 2. 기존 코멘트 읽기(중복 방지 + 대화 맥락 + 이슈당 상한) ──
           raw = gh("api", f"repos/{REPO}/issues/{NUM}/comments?per_page=100",
@@ -166,7 +232,7 @@ jobs:
                        if MARKER in (c.get("body") or "") or HEADER in (c.get("body") or "")[:40]]
           if any(f"<!-- {event_key} -->" in (c.get("body") or "") for c in grok_done):
               skip("이미 이 이벤트에 대한 Grok 의견이 있음(중복 방지)")
-          if COMMENT_AT and any((c.get("at") or "") > COMMENT_AT for c in grok_done):
+          if not TODO_MODE and COMMENT_AT and any((c.get("at") or "") > COMMENT_AT for c in grok_done):
               skip("이 글 이후에 이미 Grok이 답했다")
           if len(grok_done) >= MAX_PER_ISSUE:
               skip(f"이슈의 Grok 코멘트가 이미 {MAX_PER_ISSUE}회 → 상한")
@@ -254,6 +320,9 @@ jobs:
               prompt += ("\n## 주의: 이 저장소는 공개(누구나 열람) 상태다.\n"
                          "회원 실명·전화번호·이메일·주소·비밀번호·인바디 수치 등 개인정보를 절대 쓰지 말고, "
                          "필요하면 '회원 A'처럼 익명으로 표현하라.\n")
+          if TODO_MODE:
+              prompt += ("\n## 정기 처리\n이 이슈는 사람이 라벨 `grok:todo`로 Grok에게 맡긴 일이다. "
+                         "이슈 본문의 요청을 Grok 담당(트렌드·크리에이티브·레드팀) 관점에서 처리하라.\n")
           prompt += ("\n## 요청\n위 '답할 글'의 요청에 답하라. 최신 트렌드·여론이 필요한 질문이면 web_search·x_search를 써서 "
                      "지금 상황을 확인한 뒤 답하라. 이미 나온 말을 반복하지 말라.\n")
 
@@ -314,8 +383,8 @@ jobs:
                   break
               last_err = f"{model}: {err}"
               log(f"모델 {model} 실패 → 다음 시도 ({err[:200]})")
-              if err.startswith(("HTTP 400", "HTTP 401", "HTTP 403")):
-                  break          # 키·요청 자체의 문제면 폴백해도 같다
+              if err.startswith(("HTTP 400", "HTTP 401", "HTTP 402", "HTTP 403")):
+                  break          # 키·요청·크레딧(402) 문제면 폴백해도 같다
               if err.startswith(("HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")):
                   time.sleep(5)
                   answer, err2, dt, data = call_grok(model)
@@ -326,6 +395,14 @@ jobs:
 
           if not answer:
               log(f"::error::Grok 응답을 받지 못했습니다(모든 모델 실패). 마지막 오류: {last_err}")
+              # 크레딧·지출 한도(402)는 사람이 충전해야 풀린다 → 이슈에 한 번만 알린다(키 값·잔액은 쓰지 않음).
+              if "HTTP 402" in last_err and not any(FAIL_MARKER in (c.get("body") or "") for c in comments):
+                  note = ("Grok 자동 응답이 **xAI API 크레딧 부족(HTTP 402)** 으로 멈췄습니다. "
+                          "대표님이 xAI 콘솔(console.x.ai) 결제 화면에서 크레딧을 충전하거나 지출 한도를 올리면 "
+                          "다음 `@grok` 멘션 또는 `grok:todo` 정기 처리부터 다시 답합니다.\n\n" + FAIL_MARKER)
+                  with open("/tmp/grok_fail.md", "w", encoding="utf-8") as f:
+                      f.write(note)
+                  gh("api", f"repos/{REPO}/issues/{NUM}/comments", "-F", "body=@/tmp/grok_fail.md")
               sys.exit(1)
 
           # ── 6. 코멘트 작성 ──────────────────────────────────────────
@@ -377,6 +454,8 @@ jobs:
               log(f"::error::코멘트 작성 실패: {p.stderr.strip()[:400]}")
               sys.exit(1)
 
+          if TODO_MODE:  # 처리한 이슈는 라벨을 뗀다(다음 정기 처리가 다른 이슈를 고르게)
+              gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{NUM}/labels/grok%3Atodo")
           log(f"완료: {REPO} {kind} #{NUM} 에 Grok 의견 게시 (model={used}, 모델 {took:.1f}초, "
               f"스크립트 전체 {time.time() - T0:.1f}초)")
           PY
