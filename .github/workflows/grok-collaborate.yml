@@ -10,6 +10,9 @@
 #   4) 정기 처리(2026-12-12 대표 지시): 이슈에 라벨 `grok:todo` 를 붙여 두면 매일 09:10·21:10(KST)에
 #      아직 Grok 답이 없는 이슈 1건씩 골라 의견을 달고 라벨을 뗍니다. 라벨 이슈가 없으면 API 호출 0.
 #      Actions 탭 → "Grok 협업" → Run workflow 로 바로 한 번 돌릴 수도 있습니다.
+#      오래된 이슈부터 보고, 처리할 수 없는 이슈(상한 도달·권한 없음·`보안`/`개인정보`/`민감`/`grok:hold` 라벨)는
+#      건너뛰어 뒤 이슈가 밀리지 않게 합니다. 한 이슈만의 API 실패는 `grok:hold`로 보류합니다.
+#   5) 외부 전송 전 비식별화: 전화번호·이메일·주민번호·카드번호 모양은 가린 뒤 xAI로 보냅니다(비공개 저장소 포함).
 #
 # 안전장치
 #   - `github.event.sender.type != 'Bot'` : 봇(github-actions[bot], ChatGPT 등)이 쓴 글에는 반응하지 않습니다.
@@ -67,44 +70,87 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          MAX_PER_ISSUE_VAR: ${{ vars.GROK_MAX_PER_ISSUE }}
         run: |
           python3 - <<'PY'
-          import json, os, subprocess
+          # 오래된 이슈부터 보며 '지금 처리할 수 있는' 첫 이슈를 고른다(ChatGPT #102 검수: 앞 이슈가 막혀
+          # 뒤 이슈가 굶지 않게). 처리할 수 없는 이슈는 건너뛰고, 다시 처리될 일이 없으면 라벨을 정리한다.
+          import json, os, subprocess, sys
           repo = os.environ["REPO"]
+          ALLOWED    = {"teaeun00-design", "miscletany-ai"}
+          PRIV_ASSOC = {"OWNER", "COLLABORATOR", "MEMBER"}
+          SENSITIVE  = {"보안", "개인정보", "민감", "grok:hold"}   # 이 라벨이 같이 붙은 이슈는 외부 API로 보내지 않는다
+          MARKER, HEADER = "<!-- grok -->", "**Grok 의견**"
+          try:
+              CAP = max(1, int((os.environ.get("MAX_PER_ISSUE_VAR") or "5").strip()))
+          except ValueError:
+              CAP = 5
 
           def out(k, v):
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
                   f.write(f"{k}<<GROK_EOF\n{v}\nGROK_EOF\n")
 
-          p = subprocess.run(["gh", "api", f"repos/{repo}/issues?state=open&labels=grok:todo&per_page=30",
-                              "--jq", ".[] | {number, title, body, user: .user.login, assoc: .author_association,"
-                                      " pr: (.pull_request != null)} | tojson"],
-                             capture_output=True, text=True)
-          picked = None
-          for line in (p.stdout or "").splitlines():
-              line = line.strip()
-              if not line:
-                  continue
+          def gh_json(path):
+              p = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+              if p.returncode != 0:   # 조회 실패를 '대상 없음'으로 오인하지 않는다
+                  print(f"::error::GitHub 조회 실패({path}): {p.stderr.strip()[:300]}")
+                  sys.exit(1)
               try:
-                  it = json.loads(line)
+                  return json.loads(p.stdout or "[]")
               except json.JSONDecodeError:
-                  continue
-              c = subprocess.run(["gh", "api", f"repos/{repo}/issues/{it['number']}/comments?per_page=100",
-                                  "--jq", ".[] | .body"], capture_output=True, text=True)
-              if f"<!-- for-todo:{it['number']} -->" in (c.stdout or ""):
-                  continue          # 이미 정기 처리로 답한 이슈(라벨만 남은 경우)
-              picked = it
-              break
+                  print(f"::error::GitHub 응답 해석 실패({path})")
+                  sys.exit(1)
+
+          def drop_label(num, why):
+              print(f"#{num}: {why} → grok:todo 라벨 정리")
+              subprocess.run(["gh", "api", "-X", "DELETE", f"repos/{repo}/issues/{num}/labels/grok%3Atodo"],
+                             capture_output=True, text=True)
+
+          picked = None
+          for page in range(1, 11):
+              items = gh_json(f"repos/{repo}/issues?state=open&labels=grok:todo&sort=created&direction=asc"
+                              f"&per_page=100&page={page}")
+              if not items:
+                  break
+              for it in items:
+                  num = it["number"]
+                  labels = {(l.get("name") or "") for l in it.get("labels") or []}
+                  if labels & SENSITIVE:
+                      print(f"#{num}: 민감·보류 라벨({', '.join(sorted(labels & SENSITIVE))}) → 건너뜀")
+                      continue
+                  author = (it.get("user") or {}).get("login") or ""
+                  assoc = (it.get("author_association") or "NONE").upper()
+                  if not (assoc in PRIV_ASSOC or author in ALLOWED):
+                      print(f"#{num}: 권한 없는 작성자({author}) → 건너뜀")
+                      continue
+                  comments = []
+                  for cp in range(1, 11):
+                      batch = gh_json(f"repos/{repo}/issues/{num}/comments?per_page=100&page={cp}")
+                      comments += batch
+                      if len(batch) < 100:
+                          break
+                  bodies = [(c.get("body") or "") for c in comments]
+                  if any(f"<!-- for-todo:{num} -->" in b for b in bodies):
+                      drop_label(num, "이미 정기 처리로 답함")
+                      continue
+                  done = sum(1 for b in bodies if MARKER in b or HEADER in b[:40])
+                  if done >= CAP:
+                      drop_label(num, f"Grok 답이 이미 {done}회(상한 {CAP})")
+                      continue
+                  picked = it
+                  break
+              if picked or len(items) < 100:
+                  break
           if not picked:
-              print("처리할 이슈 없음(라벨 grok:todo 중 미답변 0건) — 호출하지 않고 종료")
+              print("처리할 이슈 없음(라벨 grok:todo 중 처리 가능 0건) — 호출하지 않고 종료")
               out("num", "")
               raise SystemExit(0)
           out("num", str(picked["number"]))
           out("title", (picked.get("title") or "")[:300])
           out("body", (picked.get("body") or "")[:8000])
-          out("author", picked.get("user") or "")
-          out("assoc", picked.get("assoc") or "NONE")
-          out("is_pr", "true" if picked.get("pr") else "false")
+          out("author", (picked.get("user") or {}).get("login") or "")
+          out("assoc", picked.get("author_association") or "NONE")
+          out("is_pr", "true" if picked.get("pull_request") else "false")
           PY
 
       - name: Grok 의견 작성
@@ -189,6 +235,22 @@ jobs:
           def clip(text, n):
               text = (text or "").strip()
               return text if len(text) <= n else text[:n] + "\n…(생략)"
+
+
+          # 외부(xAI) 전송 전 비식별화 — 비공개 저장소도 같다(ChatGPT #102 검수 2).
+          # 전화번호·이메일·주민번호·카드번호 모양은 가린다. 모델이 만드는 검색어도 이 글에서만 나오므로 같이 막힌다.
+          REDACT = [
+              (re.compile(r"\b\d{6}\s*-\s*[1-4]\d{6}\b"), "[주민번호 가림]"),
+              (re.compile(r"\b(?:\d{4}[ -]?){3}\d{4}\b"), "[카드번호 가림]"),
+              (re.compile(r"(?<!\d)01[016789][ .-]?\d{3,4}[ .-]?\d{4}(?!\d)"), "[전화번호 가림]"),
+              (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "[이메일 가림]"),
+          ]
+
+
+          def redact(text):
+              for pat, rep_ in REDACT:
+                  text = pat.sub(rep_, text or "")
+              return text
 
 
           # ── 1. 조건 판단 ─────────────────────────────────────────────
@@ -326,6 +388,10 @@ jobs:
           prompt += ("\n## 요청\n위 '답할 글'의 요청에 답하라. 최신 트렌드·여론이 필요한 질문이면 web_search·x_search를 써서 "
                      "지금 상황을 확인한 뒤 답하라. 이미 나온 말을 반복하지 말라.\n")
 
+          prompt = redact(prompt)
+          if os.environ.get("GROK_PRINT_PROMPT") == "1":   # 테스트용: 실제로 보낼 프롬프트 확인
+              log("── PROMPT ──\n" + prompt)
+
           # ── 5. xAI Responses API 호출 ───────────────────────────────
           def call_grok(model, with_cap=True):
               body = {
@@ -403,6 +469,11 @@ jobs:
                   with open("/tmp/grok_fail.md", "w", encoding="utf-8") as f:
                       f.write(note)
                   gh("api", f"repos/{REPO}/issues/{NUM}/comments", "-F", "body=@/tmp/grok_fail.md")
+              elif TODO_MODE and "HTTP 402" not in last_err:
+                  # 이 이슈만의 실패면 보류로 돌려 다음 정기 처리가 뒤 이슈로 넘어가게 한다(402는 전체 문제라 그대로).
+                  gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{NUM}/labels/grok%3Atodo")
+                  gh("api", f"repos/{REPO}/issues/{NUM}/labels", "-f", "labels[]=grok:hold")
+                  log(f"#{NUM}: 정기 처리 실패 → grok:hold 로 보류(사람이 확인 후 grok:todo 다시 붙이기)")
               sys.exit(1)
 
           # ── 6. 코멘트 작성 ──────────────────────────────────────────
