@@ -333,6 +333,15 @@ jobs:
           for prefix in (HEADER, "Grok 의견"):
               if text.startswith(prefix):
                   text = text[len(prefix):].lstrip()
+          # 모델이 앞머리("…확인하겠습니다.")를 붙이고 그 뒤에 헤더를 또 쓰는 경우가 있다.
+          # 코멘트 첫 줄은 아래에서 이미 고정 헤더로 붙으므로, 앞 5줄 안에 헤더만 있는 줄이
+          # 나오면 그 앞머리까지 함께 버려 본문만 남긴다(2026-12-11 #55 1·2차 실행에서 관측).
+          lines = text.splitlines()
+          for i, line in enumerate(lines[:5]):
+              if (i > 0 and line.strip() in (HEADER, "Grok 의견")
+                      and sum(len(x) for x in lines[:i]) <= 300):
+                  text = "\n".join(lines[i + 1:]).lstrip()
+                  break
           if len(text) > 9000:
               text = text[:9000] + "\n\n…(길이 상한으로 잘림)"
 
