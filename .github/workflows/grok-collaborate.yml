@@ -37,10 +37,6 @@ permissions:
   issues: write
   pull-requests: write
 
-concurrency:
-  group: grok-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
-
 jobs:
   grok:
     # 봇이 쓴 글은 러너를 띄우기 전에 거른다. `@grok` 이 없으면 여기서 끝나 비용·대기 0.
@@ -50,6 +46,12 @@ jobs:
        contains(github.event.issue.body, '@grok') ||
        contains(github.event.issue.title, '@grok'))
     runs-on: ubuntu-latest
+    # concurrency는 워크플로가 아니라 이 작업(job)에 둔다(2026-12-12, miscle-pt#78). 워크플로 단위면 멘션 없는
+    # 댓글도 같은 그룹에 실행을 만들어, cancel-in-progress면 진행 중 답을 취소하고 아니어도 대기 중이던
+    # 멘션 실행을 밀어낸다(답 유실). 작업 단위면 if로 건너뛴 실행은 그룹에 들어오지 않는다.
+    concurrency:
+      group: grok-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: false
     timeout-minutes: 6
     steps:
       - name: Grok 의견 작성
