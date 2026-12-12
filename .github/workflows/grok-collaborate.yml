@@ -38,8 +38,8 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: grok-${{ github.event.issue.number || github.run_id }}
-  cancel-in-progress: false
+  group: grok-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   grok:
@@ -50,7 +50,7 @@ jobs:
        contains(github.event.issue.body, '@grok') ||
        contains(github.event.issue.title, '@grok'))
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 6
     steps:
       - name: Grok 의견 작성
         env:

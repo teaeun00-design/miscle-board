@@ -34,7 +34,7 @@ permissions:
 
 concurrency:
   group: gemini-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   gemini:
@@ -42,7 +42,7 @@ jobs:
       github.event_name != 'issue_comment' ||
       (github.event.comment.user.type != 'Bot' && github.event.comment.user.login != 'github-actions[bot]')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 6
     steps:
       - name: Gemini 의견 작성
         env:
@@ -82,7 +82,7 @@ jobs:
           MENTION    = re.compile(r"@gemini(?![\w-])", re.I)
           MARKER     = "<!-- gemini:auto -->"
           # 무료 등급 키는 모델별 일일 20회 한도라, 한도에 걸리면 다음 모델로 넘어간다.
-          MODELS     = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.6-flash"]
+          MODELS     = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]   # 2026-12-12: 5개→2개 (한도 소진 시 5번 재시도로 시간·실패가 늘던 문제)
 
 
           def log(msg):
@@ -201,7 +201,7 @@ jobs:
                   headers={"Content-Type": "application/json", "x-goog-api-key": KEY},
               )
               try:
-                  with urllib.request.urlopen(req, timeout=120) as r:
+                  with urllib.request.urlopen(req, timeout=90) as r:
                       data = json.load(r)
               except urllib.error.HTTPError as e:
                   detail = e.read().decode("utf-8", "replace")[:300]
@@ -216,7 +216,13 @@ jobs:
               return text.strip(), ""
 
 
+          # 2026-12-12 (#78 · Actions 비용 절감): 무료 키 한도(429)에 걸리면 5개 모델을 차례로
+          # 다시 부르며 시간을 태우고 결국 실패(=빨간 실행)하던 동작을 바꿨다.
+          #  - 모델은 2개(flash → flash-lite)만 시도하고, 429면 곧바로 멈춘다.
+          #  - 한도 소진은 장애가 아니라 정상적인 무료 한도 상태이므로 실패로 남기지 않고(exit 0)
+          #    경고만 남긴다. 실패 알림·재시도로 시간이 새지 않게 하기 위해서다.
           answer, used, last_err = "", "", ""
+          quota_hit = False
           for model in MODELS:
               for attempt in (1, 2):
                   answer, err = call_gemini(model)
@@ -234,10 +240,14 @@ jobs:
               if err.startswith(("HTTP 400", "HTTP 401", "HTTP 403")):
                   break  # 키·요청 자체의 문제면 폴백해도 같다
               if err.startswith("HTTP 429"):
-                  time.sleep(2)
+                  quota_hit = True
+                  break  # 한도 소진 → 남은 모델도 같은 키라 의미 없다
 
           if not answer:
-              log(f"::error::Gemini 응답을 받지 못했습니다(모든 모델 소진/실패). 마지막 오류: {last_err}")
+              if quota_hit:
+                  log(f"::warning::Gemini 무료 한도(429)로 이번 요청은 답하지 못했습니다. 이번 달 남은 한도는 태평양 자정(17:00 KST)에 풀립니다. 마지막 오류: {last_err}")
+                  sys.exit(0)
+              log(f"::error::Gemini 응답을 받지 못했습니다. 마지막 오류: {last_err}")
               sys.exit(1)
 
           # ── 6. 코멘트 작성 ──────────────────────────────────────────
