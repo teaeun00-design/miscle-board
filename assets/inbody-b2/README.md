@@ -33,3 +33,12 @@
 
 - 로컬 390px 3역할(회원·오너·트레이너) + 기록 0건 회원 **35항목 통과 / 0실패**, JS 오류 0, 가로 넘침 0
 - `pytest` **240 passed, 42 skipped**
+
+## 라이브 배포 확인 (2026-12-13 01:30 KST, `?v=20261213a`)
+
+| 파일 | 무엇 |
+|---|---|
+| [`live-single-390.png`](live-single-390.png) | `https://miscle-pt.mycafe24.ai/?go=inbody` 390px 실화면 |
+| [`live-report-390.png`](live-report-390.png) | 라이브 전체(그래프·푸터 포함) |
+
+임시 QA 회원으로 촬영한 뒤 회원을 삭제했습니다(촬영 후 회원 186·인바디 22 원복 확인).
