@@ -84,6 +84,11 @@ jobs:
           # 무료 등급 키는 모델별 일일 20회 한도라, 한도에 걸리면 다음 모델로 넘어간다.
           MODELS     = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]   # 2026-12-12: 5개→2개 (한도 소진 시 5번 재시도로 시간·실패가 늘던 문제)
 
+          # ── 프롬프트 길이 상한 (2026-12-13 비용 절감) — 여기 한곳에서 관리 ──
+          BODY_MAX      = 4000   # 이슈·PR 본문 최대 글자 수 (이전 6,000)
+          KEEP_COMMENTS = 3      # 프롬프트에 넣는 최근 코멘트 수 (이전 6)
+          COMMENT_CHARS = 800    # 코멘트 1건당 최대 글자 수 (이전 700)
+
 
           def log(msg):
               print(msg, flush=True)
@@ -143,8 +148,8 @@ jobs:
           for c in comments:
               if c["login"] in {"github-actions[bot]", "gemini-collaborate[bot]"} and MARKER in (c.get("body") or ""):
                   continue
-              history.append(f"- {c['login']}: {clip(c.get('body'), 700)}")
-          history = history[-6:]
+              history.append(f"- {c['login']}: {clip(c.get('body'), COMMENT_CHARS)}")
+          history = history[-KEEP_COMMENTS:]
 
           # ── 3. 저장소 성격·PR 변경 파일 ─────────────────────────────
           is_public = False
@@ -182,7 +187,7 @@ jobs:
           {clip(TITLE, 300)}
 
           ## {kind} 본문
-          {clip(BODY, 6000)}
+          {clip(BODY, BODY_MAX)}
           """
           if files_summary:
               prompt += f"\n## 변경 파일 (status +추가/-삭제 경로)\n{files_summary}\n"
