@@ -240,7 +240,7 @@ jobs:
           prompt: ${{ steps.prep.outputs.prompt }}
           settings: |-
             {
-              "model": { "maxSessionTurns": 3 },
+              "model": { "maxSessionTurns": 8 },
               "telemetry": { "enabled": false }
             }
 
@@ -262,7 +262,7 @@ jobs:
           prompt: ${{ steps.prep.outputs.prompt }}
           settings: |-
             {
-              "model": { "maxSessionTurns": 3 },
+              "model": { "maxSessionTurns": 8 },
               "telemetry": { "enabled": false }
             }
 
