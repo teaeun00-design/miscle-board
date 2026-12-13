@@ -32,16 +32,25 @@ permissions:
   issues: write
   pull-requests: write
 
-concurrency:
-  group: gemini-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
-
 jobs:
   gemini:
+    # 비용(2026-12-12, miscle-pt#78): 예전에는 사람 댓글마다 러너를 띄운 뒤 안에서 '@gemini 없음'으로
+    # 끝냈다. GitHub는 작업마다 1분 단위로 올려 청구하므로 몇 초짜리 건너뜀도 1분씩 나갔다.
+    # 이제 멘션이 없으면 러너를 띄우지 않는다(건너뜀 = 청구 0). 안쪽 정규식 검사는 그대로 둔다
+    # (`@gemini-cli`처럼 다른 이름이 걸리면 안에서 한 번 더 거른다).
     if: >-
-      github.event_name != 'issue_comment' ||
-      (github.event.comment.user.type != 'Bot' && github.event.comment.user.login != 'github-actions[bot]')
+      (github.event_name == 'issue_comment' &&
+       github.event.comment.user.type != 'Bot' && github.event.comment.user.login != 'github-actions[bot]' &&
+       contains(github.event.comment.body, '@gemini')) ||
+      (github.event_name == 'issues' && contains(github.event.issue.body, '@gemini')) ||
+      (github.event_name == 'pull_request_target' && contains(github.event.pull_request.body, '@gemini'))
     runs-on: ubuntu-latest
+    # concurrency는 워크플로가 아니라 이 작업(job)에 둔다(2026-12-12, miscle-pt#78). 워크플로 단위면 멘션 없는
+    # 댓글도 같은 그룹에 실행을 만들어, cancel-in-progress면 진행 중 답을 취소하고 아니어도 대기 중이던
+    # 멘션 실행을 밀어낸다(답 유실). 작업 단위면 if로 건너뛴 실행은 그룹에 들어오지 않는다.
+    concurrency:
+      group: gemini-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: false
     timeout-minutes: 6
     steps:
       - name: Gemini 의견 작성
