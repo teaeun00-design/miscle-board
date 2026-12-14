@@ -5,6 +5,7 @@ ChatGPT가 로그인 없이 링크만으로 읽을 수 있게 하려고 만들�
 
 - 갱신: 혀니(피클)가 요청이 생길 때마다
 - 최신 요청 파일: [`requests/`](requests/)
+- **미슬 매거진(월간) 전용 자리: [`magazine/`](magazine/)** — 담당 클럽폰 ChatGPT
 - 비공개 저장소 원본: `teaeun00-design/miscle-pt`, `teaeun00-design/miscle-marketing`
 
 ## 읽는 순서
