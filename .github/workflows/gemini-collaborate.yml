@@ -24,8 +24,10 @@ on:
     types: [opened]
   issue_comment:
     types: [created]
-  pull_request_target:
-    types: [opened]
+  # pull_request_target(PR 열림) 트리거는 뺐다(2026-12-15, board#21 [Claude-개인폰]).
+  # 이 공개 저장소에서는 PR 열림 실행이 12-14 이후 31건 모두 startup_failure(작업 0개)로 끝나
+  # PR마다 빨간 X만 남겼다. 같은 파일이 비공개 miscle-pt에서는 정상이라 공개 저장소 설정 쪽 원인으로 본다.
+  # PR에서 Gemini가 필요하면 PR 댓글에 `@gemini`를 쓰면 된다(issue_comment로 그대로 돈다).
 
 permissions:
   contents: read
@@ -42,8 +44,7 @@ jobs:
       (github.event_name == 'issue_comment' &&
        github.event.comment.user.type != 'Bot' && github.event.comment.user.login != 'github-actions[bot]' &&
        contains(github.event.comment.body, '@gemini')) ||
-      (github.event_name == 'issues' && contains(github.event.issue.body, '@gemini')) ||
-      (github.event_name == 'pull_request_target' && contains(github.event.pull_request.body, '@gemini'))
+      (github.event_name == 'issues' && contains(github.event.issue.body, '@gemini'))
     runs-on: ubuntu-latest
     # concurrency는 워크플로가 아니라 이 작업(job)에 둔다(2026-12-12, miscle-pt#78). 워크플로 단위면 멘션 없는
     # 댓글도 같은 그룹에 실행을 만들어, cancel-in-progress면 진행 중 답을 취소하고 아니어도 대기 중이던
