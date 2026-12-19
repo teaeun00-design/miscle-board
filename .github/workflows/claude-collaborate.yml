@@ -107,8 +107,8 @@ jobs:
           MARKER     = "<!-- claude -->"
           HEADER     = "**Claude 의견**"
           MAX_PER_ISSUE = 3
-          # 모델: 역할상 정확도가 중요한 sonnet 우선, 과부하·한도면 haiku로 내려간다(둘 다 수 초).
-          MODELS     = ["claude-sonnet-5-5", "claude-haiku-5-5"]
+          # 모델: 비용이 낮은 haiku 우선, 과부하·한도면 sonnet으로 올린다(둘 다 수 초). (2026-12-19 대표 지시: 키 사용량 절감)
+          MODELS     = ["claude-haiku-5-5", "claude-sonnet-5-5"]
           EFFORT     = "low"
           MAX_TOKENS = 2400
           API        = "https://api.anthropic.com/v1/messages"
